@@ -22,10 +22,18 @@ Include, when you can:
 The fix ships as a new version of the integration, and the advisory is published
 once users can update.
 
+## Credentials
+
+The integration stores the My.JDownloader email and password in the Gladys
+configuration (a `secret` field). The password is only used to derive the
+encryption keys of the My.JDownloader protocol: it is never sent over the
+network as is, and neither it nor the session tokens are written in the logs.
+
 ## Scope
 
 In scope: the code of this repository and the Docker image it publishes.
 
 Out of scope: Gladys Assistant itself (report to
 [GladysAssistant/Gladys](https://github.com/GladysAssistant/Gladys/security)) and
-the third-party services and APIs this integration talks to.
+the third-party services and APIs this integration talks to (JDownloader and
+My.JDownloader: report to [AppWork](https://jdownloader.org)).

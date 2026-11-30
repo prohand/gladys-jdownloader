@@ -1,166 +1,279 @@
 // -----------------------------------------------------------------------------
-// Dashboard widgets (SDK v0.14+, Gladys 5.1+).
+// Dashboard widgets (manifest `widgets`).
 //
-// A widget puts the integration's own data on the Gladys dashboard without a
-// dedicated core widget. The manifest `widgets` field declares its identity
-// (key, label, icon, optional per-instance `settings`); at runtime the
-// integration returns a DECLARATIVE content — `text`, `value`, `gauge`,
-// `status`, `chart`, `card-list`, `image`, `button` — that the core renders
-// with its own theme, dark mode and translations. No HTML, no CSS.
+// `downloads`: the essentials of one JDownloader — live speed, packages and
+// remaining size tiles, the download list, the status, and start / pause /
+// stop buttons. The content is declarative (the core renders it); every
+// text is a multi-language object the core picks from.
 //
 // Each entry of WIDGETS is keyed by the widget `key` and exposes:
-//   - get(gladys, { settings, language, units, config }): the content,
-//     registered by index.js with `gladys.onWidgetGet(key, ...)`;
-//   - action(gladys, { actionKey, params, settings, config }) (optional): a
-//     tapped `button` carrying an `action`, registered with
-//     `gladys.onWidgetAction`.
-//
-// Check your contents in the tests with `validateWidgetContent` (exported by
-// the SDK, see test/widgets.test.js), or run with DEBUG=gladys-integration-sdk
-// to have the SDK log every violation of the vocabulary and the budget.
+//   - get(service, { settings, language }): the content (`onWidgetGet`);
+//   - action(service, { actionKey, params }): a tapped button (`onWidgetAction`).
 // -----------------------------------------------------------------------------
 
-import {
-  createLogger,
-  DEVICE_FEATURE_CATEGORIES,
-  DEVICE_TRANSPORTS,
-  WIDGET_COLORS,
-} from '@gladysassistant/integration-sdk';
-import { identifyDevice } from './devices/index.js';
-import { weatherStation } from './devices/weatherStation.js';
-import { plug } from './devices/plug.js';
-import { light } from './devices/light.js';
+import { createLogger, WIDGET_COLORS } from '@gladysassistant/integration-sdk';
+import { COMMANDS, STATUS } from './jdownloader.js';
+import { FEATURE, deviceIds } from './devices/jdownloader.js';
+import { COMMAND_DONE, STATUS_LABELS } from './i18n.js';
 
 const logger = createLogger({ name: 'widgets' });
 
-// Widget key, as declared in the manifest `widgets` field.
-export const DEMO_STATUS_WIDGET = 'demo_status';
+export const DOWNLOADS_WIDGET = 'downloads';
 
-// Keys of the `button` actions the demo_status content declares.
-const DEMO_STATUS_ACTIONS = { IDENTIFY_LIGHT: 'identify_light' };
+// A snapshot younger than this is shown as is, an older one is read again.
+const SNAPSHOT_MAX_AGE_MS = 30_000;
+const MAX_PACKAGES = 8;
 
-// How the plug transport reads in the status list.
-const TRANSPORT_STATUS = {
-  [DEVICE_TRANSPORTS.LOCAL]: { value: { en: 'Local', fr: 'Locale' }, color: WIDGET_COLORS.SUCCESS },
-  [DEVICE_TRANSPORTS.CLOUD]: { value: { en: 'Cloud', fr: 'Cloud' }, color: WIDGET_COLORS.INFO },
-  [DEVICE_TRANSPORTS.UNREACHABLE]: {
-    value: { en: 'Unreachable', fr: 'Injoignable' },
-    color: WIDGET_COLORS.DANGER,
+const STATUS_COLORS = {
+  [STATUS.RUNNING]: WIDGET_COLORS.SUCCESS,
+  [STATUS.PAUSED]: WIDGET_COLORS.WARNING,
+  [STATUS.STOPPED]: WIDGET_COLORS.NEUTRAL,
+  [STATUS.IDLE]: WIDGET_COLORS.NEUTRAL,
+  [STATUS.OFFLINE]: WIDGET_COLORS.DANGER,
+};
+
+const YES = { en: 'Yes', fr: 'Oui', de: 'Ja', es: 'Sí' };
+const NO = { en: 'No', fr: 'Non', de: 'Nein', es: 'No' };
+const ON = { en: 'On', fr: 'Activée', de: 'An', es: 'Activado' };
+const OFF = { en: 'Off', fr: 'Désactivée', de: 'Aus', es: 'Desactivado' };
+
+const BADGES = {
+  running: {
+    text: { en: 'Downloading', fr: 'En cours', de: 'Lädt', es: 'Descargando' },
+    color: WIDGET_COLORS.PRIMARY,
+  },
+  finished: {
+    text: { en: 'Finished', fr: 'Terminé', de: 'Fertig', es: 'Terminado' },
+    color: WIDGET_COLORS.SUCCESS,
+  },
+  disabled: {
+    text: { en: 'Disabled', fr: 'Désactivé', de: 'Deaktiviert', es: 'Desactivado' },
+    color: WIDGET_COLORS.NEUTRAL,
+  },
+  queued: {
+    text: { en: 'Queued', fr: 'En attente', de: 'Wartend', es: 'En cola' },
+    color: WIDGET_COLORS.INFO,
   },
 };
 
-// A live tile references a feature by its external_id: read it from the
-// discovery payload itself, so the widget and the device never disagree.
-function featureExternalId(gladys, config, blueprint, category) {
-  const device = blueprint.buildDevice(gladys, config);
-  return device.features.find((feature) => feature.category === category).external_id;
+const UNITS = ['B', 'KB', 'MB', 'GB', 'TB'];
+
+/** 1536 -> "1.5 KB" (binary multiples, like JDownloader shows them). */
+export function formatBytes(bytes) {
+  let value = Math.max(0, Number(bytes) || 0);
+  let unit = 0;
+  while (value >= 1024 && unit < UNITS.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  const digits = unit === 0 || value >= 100 ? 0 : 1;
+  return `${value.toFixed(digits)} ${UNITS[unit]}`;
 }
 
-function plugConnectionStatus(gladys, config) {
-  const { transport, degraded } = plug.transport(gladys, config);
-  const { value, color } = TRANSPORT_STATUS[transport];
-  if (degraded) {
+function badgeOf(pkg) {
+  if (pkg.finished) return BADGES.finished;
+  if (!pkg.enabled) return BADGES.disabled;
+  if (pkg.running) return BADGES.running;
+  return BADGES.queued;
+}
+
+// Running packages first, then the queue, then the finished ones.
+function rank(pkg) {
+  if (pkg.running) return 0;
+  if (!pkg.finished && pkg.enabled) return 1;
+  if (!pkg.finished) return 2;
+  return 3;
+}
+
+function packageItem(pkg) {
+  const percent = pkg.bytesTotal > 0 ? Math.floor((pkg.bytesLoaded / pkg.bytesTotal) * 100) : 0;
+  const size = `${formatBytes(pkg.bytesLoaded)} / ${formatBytes(pkg.bytesTotal)}`;
+  return {
+    title: pkg.name.length > 60 ? `${pkg.name.slice(0, 59)}…` : pkg.name || '—',
+    subtitle: pkg.finished ? formatBytes(pkg.bytesTotal) : `${percent} % · ${size}`,
+    badge: badgeOf(pkg),
+  };
+}
+
+function text(value, variant = 'caption') {
+  return { type: 'text', variant, text: value };
+}
+
+function button(label, icon, actionKey, device, style = 'secondary') {
+  return { type: 'button', label, icon, style, action: { key: actionKey, params: { device } } };
+}
+
+function liveTiles(ids) {
+  return [
+    {
+      type: 'value',
+      label: { en: 'Speed', fr: 'Débit', de: 'Geschwindigkeit', es: 'Velocidad' },
+      icon: 'download',
+      device_feature: ids.feature(FEATURE.DOWNLOAD_SPEED),
+    },
+    {
+      type: 'value',
+      label: { en: 'Remaining', fr: 'Restant', de: 'Verbleibend', es: 'Restante' },
+      icon: 'hard-drive',
+      device_feature: ids.feature(FEATURE.REMAINING),
+    },
+    {
+      type: 'value',
+      label: { en: 'Packages', fr: 'Paquets', de: 'Pakete', es: 'Paquetes' },
+      icon: 'package',
+      device_feature: ids.feature(FEATURE.PACKAGES),
+    },
+  ];
+}
+
+/** Content of the `downloads` widget for one JDownloader. */
+export async function buildDownloadsContent(service, externalId) {
+  const jdId = externalId ? service.resolveJdId(externalId) : null;
+  if (!jdId) {
     return {
-      value: { en: `${value.en} (degraded mode)`, fr: `${value.fr} (mode dégradé)` },
-      color: WIDGET_COLORS.WARNING,
+      ttl_seconds: 300,
+      components: [
+        text({
+          en: 'Choose a JDownloader in the widget settings.',
+          fr: 'Choisissez un JDownloader dans les réglages du widget.',
+          de: 'Wählen Sie einen JDownloader in den Widget-Einstellungen.',
+          es: 'Elija un JDownloader en los ajustes del widget.',
+        }),
+      ],
     };
   }
-  return { value, color };
+  const ids = deviceIds(service.gladys, jdId);
+  const snapshot = await service.getSnapshot(jdId, SNAPSHOT_MAX_AGE_MS);
+  const name = service.instanceName(jdId);
+
+  if (!snapshot) {
+    return {
+      ttl_seconds: 60,
+      components: [
+        text(name, 'heading'),
+        {
+          type: 'status',
+          items: [
+            {
+              label: { en: 'Status', fr: 'État', de: 'Status', es: 'Estado' },
+              icon: 'power',
+              value: STATUS_LABELS.offline,
+              color: STATUS_COLORS.offline,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  const packages = [...snapshot.packages].sort((a, b) => rank(a) - rank(b)).slice(0, MAX_PACKAGES);
+  const components = [text(name, 'heading'), ...liveTiles(ids)];
+  if (packages.length > 0) {
+    components.push({ type: 'card-list', display: 'list', items: packages.map(packageItem) });
+  } else {
+    components.push(
+      text({
+        en: 'The download list is empty.',
+        fr: 'La liste des téléchargements est vide.',
+        de: 'Die Download-Liste ist leer.',
+        es: 'La lista de descargas está vacía.',
+      }),
+    );
+  }
+  components.push({
+    type: 'status',
+    items: [
+      {
+        label: { en: 'Status', fr: 'État', de: 'Status', es: 'Estado' },
+        icon: 'activity',
+        value: STATUS_LABELS[snapshot.status],
+        color: STATUS_COLORS[snapshot.status],
+      },
+      {
+        label: { en: 'Link grabber', fr: 'Capteur de liens', de: 'Linksammler', es: 'Capturador' },
+        icon: 'link',
+        value: snapshot.linkgrabberCount,
+        color: WIDGET_COLORS.NEUTRAL,
+      },
+      {
+        label: { en: 'Speed limit', fr: 'Limite de débit', de: 'Tempolimit', es: 'Límite' },
+        icon: 'sliders',
+        value: snapshot.speedLimit ? ON : OFF,
+        color: snapshot.speedLimit ? WIDGET_COLORS.WARNING : WIDGET_COLORS.NEUTRAL,
+      },
+      {
+        label: {
+          en: 'Update available',
+          fr: 'Mise à jour disponible',
+          de: 'Update verfügbar',
+          es: 'Actualización disponible',
+        },
+        icon: 'refresh-cw',
+        value: snapshot.updateAvailable ? YES : NO,
+        color: snapshot.updateAvailable ? WIDGET_COLORS.INFO : WIDGET_COLORS.NEUTRAL,
+      },
+    ],
+  });
+
+  const device = ids.device;
+  if (snapshot.status === STATUS.RUNNING || snapshot.status === STATUS.PAUSED) {
+    components.push(
+      snapshot.paused
+        ? button(
+            { en: 'Resume', fr: 'Reprendre', de: 'Fortsetzen', es: 'Reanudar' },
+            'play',
+            'resume',
+            device,
+            'primary',
+          )
+        : button({ en: 'Pause', fr: 'Pause', de: 'Pause', es: 'Pausa' }, 'pause', 'pause', device),
+      button(
+        { en: 'Stop', fr: 'Arrêter', de: 'Stoppen', es: 'Detener' },
+        'square',
+        'stop',
+        device,
+        'danger',
+      ),
+    );
+  } else {
+    components.push(
+      button(
+        { en: 'Start', fr: 'Démarrer', de: 'Starten', es: 'Iniciar' },
+        'play',
+        'start',
+        device,
+        'primary',
+      ),
+    );
+  }
+
+  // The live tiles follow the published states on their own; the list and
+  // the status are pulled again at this pace, or on a nudge after a poll.
+  return { ttl_seconds: 60, components };
 }
 
 export const WIDGETS = {
-  [DEMO_STATUS_WIDGET]: {
-    // `settings` holds the per-instance values of the declared `settings`
-    // (none here); `language` and `units` are those of the user viewing the
-    // dashboard, for the values you format yourself. Multi-language objects
-    // (`{ en, fr }`) are picked by the core, like everywhere else.
-    async get(gladys, { config }) {
-      logger.debug(`onWidgetGet <- ${DEMO_STATUS_WIDGET}`);
-      return {
-        // Reload policy: the computed parts below only change with the
-        // config, and index.js nudges the widget on every (re)connection and
-        // config update (see refreshWidgets) — the TTL is just a safety net.
-        ttl_seconds: 300,
-        components: [
-          // Device-bound tiles: LIVE, they follow the published states over
-          // the core's real-time path. No TTL, no nudge involved.
-          {
-            type: 'value',
-            label: { en: 'Temperature', fr: 'Température' },
-            icon: 'thermometer',
-            device_feature: featureExternalId(
-              gladys,
-              config,
-              weatherStation,
-              DEVICE_FEATURE_CATEGORIES.TEMPERATURE_SENSOR,
-            ),
-          },
-          {
-            type: 'value',
-            label: { en: 'Office plug', fr: 'Prise du bureau' },
-            icon: 'zap',
-            device_feature: featureExternalId(
-              gladys,
-              config,
-              plug,
-              DEVICE_FEATURE_CATEGORIES.ENERGY_SENSOR,
-            ),
-          },
-          // Computed rows: what the integration knows that no device feature
-          // carries. Served from the core cache until the TTL or a nudge.
-          {
-            type: 'status',
-            items: [
-              {
-                label: { en: 'Plug connection', fr: 'Connexion de la prise' },
-                icon: 'wifi',
-                ...plugConnectionStatus(gladys, config),
-              },
-              {
-                label: { en: 'Observed location', fr: 'Position observée' },
-                icon: 'map-pin',
-                value: `${config.latitude.toFixed(2)}, ${config.longitude.toFixed(2)}`,
-                color: WIDGET_COLORS.NEUTRAL,
-              },
-            ],
-          },
-          // `params` are declared HERE and sent back as-is: the handler never
-          // receives user input (a dashboard can hang on a public wall).
-          {
-            type: 'button',
-            label: { en: 'Identify the light', fr: 'Identifier la lampe' },
-            icon: 'eye',
-            style: 'secondary',
-            action: {
-              key: DEMO_STATUS_ACTIONS.IDENTIFY_LIGHT,
-              params: { device: light.deviceExternalId(gladys) },
-            },
-          },
-        ],
-      };
+  [DOWNLOADS_WIDGET]: {
+    async get(service, { settings }) {
+      logger.debug(`onWidgetGet <- ${DOWNLOADS_WIDGET}`);
+      return buildDownloadsContent(service, settings?.device);
     },
 
-    // Resolve an optional toast (string or multi-language object, ≤ 200
-    // characters). After a successful action the core drops the cached
-    // content and every open dashboard refetches it: no nudge needed.
-    async action(gladys, { actionKey, params, config }) {
-      logger.info(`onWidgetAction <- ${DEMO_STATUS_WIDGET}.${actionKey}`);
-      if (actionKey === DEMO_STATUS_ACTIONS.IDENTIFY_LIGHT) {
-        return identifyDevice(gladys, params.device, config);
+    // `params` are the ones declared in the content (never user input).
+    async action(service, { actionKey, params }) {
+      logger.info(`onWidgetAction <- ${DOWNLOADS_WIDGET}.${actionKey}`);
+      if (!COMMANDS.includes(actionKey)) {
+        throw new Error(`Unknown widget action: ${actionKey}`);
       }
-      // Throwing acks the action as failed: the message reaches the user.
-      throw new Error(`Unknown widget action: ${actionKey}`);
+      await service.command(service.resolveJdId(params?.device), actionKey);
+      return COMMAND_DONE[actionKey];
     },
   },
 };
 
 /**
- * Freshness nudge: ask the core to re-pull every widget NOW instead of
- * waiting for the content TTL. Call it when you KNOW a computed content
- * changed (here: the config, which drives the plug transport and the observed
- * location) — and after every (re)connection, since the nudges are
- * fire-and-forget: rate-limited core-side to 1 per 10 s per widget, dropped
- * silently while disconnected.
+ * Freshness nudge: ask the core to re-pull every widget now (rate-limited
+ * core-side to 1 per 10 s per widget, dropped while disconnected).
  */
 export function refreshWidgets(gladys) {
   for (const key of Object.keys(WIDGETS)) {
